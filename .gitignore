@@ -1,0 +1,24 @@
+# Build output & caches
+build/
+dist/
+out/
+.fetchcontent/
+cmake-build-*/
+
+# Packaged releases & archives
+*.zip
+
+# OS metadata
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# IDE & editor folders
+.vscode/
+.idea/
+.vs/
+*.xcodeproj/
+*.xcworkspace/
+*.user
+*.suo
+*.sln.docstates

@@ -1,0 +1,207 @@
+name: Build NACHTVOX
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: "Create a GitHub Release with the built artifacts"
+        required: false
+        type: boolean
+        default: false
+      release_tag:
+        description: "Tag name for the GitHub Release (used only when create_release is enabled)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows
+            os: windows-latest
+            artifact_name: NACHTVOX-Windows-VST3
+            zip_name: NACHTVOX-Windows-VST3.zip
+          - platform: macos
+            os: macos-latest
+            artifact_name: NACHTVOX-macOS-VST3-AU
+            zip_name: NACHTVOX-macOS-VST3-AU.zip
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Cache FetchContent dependencies (JUCE)
+        uses: actions/cache@v4
+        with:
+          path: .fetchcontent
+          key: ${{ runner.os }}-fetchcontent-${{ hashFiles('CMakeLists.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-fetchcontent-
+
+      - name: Configure CMake (Windows)
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          cmake -B build `
+            -A x64 `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DFETCHCONTENT_BASE_DIR="${{ github.workspace }}/.fetchcontent"
+
+      - name: Configure CMake (macOS)
+        if: matrix.platform == 'macos'
+        shell: bash
+        run: |
+          cmake -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 \
+            -DFETCHCONTENT_BASE_DIR="${{ github.workspace }}/.fetchcontent"
+
+      - name: Build VST3 and Standalone (Windows)
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          cmake --build build --config Release --parallel --target NACHTVOX_VST3 NACHTVOX_Standalone
+
+      - name: Build VST3, AU and Standalone (macOS)
+        if: matrix.platform == 'macos'
+        shell: bash
+        run: |
+          cmake --build build --config Release --parallel --target NACHTVOX_VST3 NACHTVOX_AU NACHTVOX_Standalone
+
+      - name: Package Windows VST3
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $preferredPath = Join-Path "build" "NACHTVOX_artefacts/Release/VST3/NACHTVOX.vst3"
+          if (Test-Path -Path $preferredPath -PathType Container) {
+            $vst3 = Get-Item $preferredPath
+          } else {
+            $vst3 = Get-ChildItem -Path "build" -Recurse -Directory -Filter "NACHTVOX.vst3" | Select-Object -First 1
+          }
+
+          if (-not $vst3) {
+            Write-Error "Could not locate built NACHTVOX.vst3 inside build/."
+            exit 1
+          }
+
+          Write-Host "Found VST3 bundle at: $($vst3.FullName)"
+
+          $stageDir = Join-Path $PWD "dist/windows"
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+          Copy-Item -Path $vst3.FullName -Destination (Join-Path $stageDir "NACHTVOX.vst3") -Recurse -Force
+
+          $zipPath = Join-Path $PWD "${{ matrix.zip_name }}"
+          if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
+          Compress-Archive -Path (Join-Path $stageDir "NACHTVOX.vst3") -DestinationPath $zipPath -CompressionLevel Optimal
+
+          Write-Host "Packaged: $zipPath"
+
+      - name: Package macOS VST3 and AU
+        if: matrix.platform == 'macos'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          PREFERRED_VST3="build/NACHTVOX_artefacts/Release/VST3/NACHTVOX.vst3"
+          if [[ -d "$PREFERRED_VST3" ]]; then
+            VST3_PATH="$PREFERRED_VST3"
+          else
+            VST3_PATH="$(find build -type d -name 'NACHTVOX.vst3' | head -n 1 || true)"
+          fi
+
+          PREFERRED_AU="build/NACHTVOX_artefacts/Release/AU/NACHTVOX.component"
+          if [[ -d "$PREFERRED_AU" ]]; then
+            AU_PATH="$PREFERRED_AU"
+          else
+            AU_PATH="$(find build -type d -name 'NACHTVOX.component' | head -n 1 || true)"
+          fi
+
+          if [[ -z "${VST3_PATH}" ]]; then
+            echo "::error::Could not locate built NACHTVOX.vst3 inside build/."
+            exit 1
+          fi
+
+          if [[ -z "${AU_PATH}" ]]; then
+            echo "::error::Could not locate built NACHTVOX.component inside build/."
+            exit 1
+          fi
+
+          echo "Found VST3 bundle at: ${VST3_PATH}"
+          echo "Found AU bundle at:   ${AU_PATH}"
+
+          STAGE_DIR="${PWD}/dist/macos"
+          mkdir -p "${STAGE_DIR}"
+          cp -R "${VST3_PATH}" "${STAGE_DIR}/NACHTVOX.vst3"
+          cp -R "${AU_PATH}" "${STAGE_DIR}/NACHTVOX.component"
+
+          ZIP_PATH="${PWD}/${{ matrix.zip_name }}"
+          rm -f "${ZIP_PATH}"
+          (cd "${STAGE_DIR}" && zip -r -y "${ZIP_PATH}" NACHTVOX.vst3 NACHTVOX.component)
+
+          echo "Packaged: ${ZIP_PATH}"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.zip_name }}
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') ||
+      (github.event_name == 'workflow_dispatch' && inputs.create_release == true)
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: >-
+            ${{
+              startsWith(github.ref, 'refs/tags/v') && github.ref_name ||
+              (inputs.release_tag != '' && inputs.release_tag || format('nightly-{0}', github.run_number))
+            }}
+          name: >-
+            NACHTVOX ${{
+              startsWith(github.ref, 'refs/tags/v') && github.ref_name ||
+              (inputs.release_tag != '' && inputs.release_tag || format('Build {0}', github.run_number))
+            }}
+          files: |
+            artifacts/NACHTVOX-Windows-VST3.zip
+            artifacts/NACHTVOX-macOS-VST3-AU.zip
+          generate_release_notes: true
